@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChartRace — bar chart races from CSV</title>
+<meta name="description" content="Turn a CSV into an animated bar chart race. One HTML file, no upload, export WebM. Agent skill included.">
+<style>
+  :root { --bg:#f6f1e7; --ink:#23201b; --muted:#8a8172; --card:#fffdf7; --line:#ddd3bf; --accent:#e4572e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:28px 20px 6px; max-width:1180px; margin:0 auto; }
+  h1 { margin:0; font-size:34px; letter-spacing:-.5px; }
+  h1 .pop { color:var(--accent); }
+  .tag { color:var(--muted); margin:6px 0 0; font-size:16px; }
+  main { max-width:1180px; margin:0 auto; padding:18px 20px 40px; display:grid; grid-template-columns:1fr 320px; gap:18px; }
+  @media (max-width:900px){ main{grid-template-columns:1fr;} }
+  .stage { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; }
+  canvas { width:100%; height:auto; display:block; border-radius:8px; }
+  .transport { display:flex; gap:10px; align-items:center; margin-top:12px; }
+  .transport input[type=range]{ flex:1; }
+  button { font:inherit; font-weight:600; border:1px solid var(--line); background:var(--card); color:var(--ink);
+           border-radius:9px; padding:9px 14px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  label { font-size:13px; font-weight:600; color:var(--muted); display:block; margin-bottom:5px; }
+  select, input[type=text], textarea { width:100%; font:inherit; padding:9px 10px; border:1px solid var(--line);
+           border-radius:9px; background:#fff; color:var(--ink); }
+  textarea { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; height:150px; resize:vertical; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .hint { font-size:12.5px; color:var(--muted); line-height:1.5; }
+  .err { color:#b3261e; font-size:13px; min-height:16px; }
+  footer { max-width:1180px; margin:0 auto; padding:0 20px 36px; color:var(--muted); font-size:14px; line-height:1.6; }
+  code { background:#efe7d6; padding:1px 6px; border-radius:5px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Chart<span class="pop">Race</span></h1>
+  <p class="tag">A CSV in, a bar chart race out. Nothing leaves your browser — export the video when it looks right.</p>
+</header>
+<main>
+  <section class="stage">
+    <canvas id="cv" width="1280" height="720"></canvas>
+    <div class="transport">
+      <button id="play" class="primary">▶ Play</button>
+      <input id="scrub" type="range" min="0" max="1000" value="0">
+      <span id="clock" class="hint"></span>
+    </div>
+    <div class="transport">
+      <button id="export">Export WebM</button>
+      <button id="png">PNG frame</button>
+      <span class="hint">WebM records in real time — the race plays once while it records.</span>
+    </div>
+  </section>
+  <aside class="panel">
+    <div>
+      <label for="sample">Sample data (illustrative)</label>
+      <select id="sample"></select>
+    </div>
+    <div>
+      <label for="csv">Your CSV — long <code>name,year,value</code> or wide <code>name,2000,2001,…</code></label>
+      <textarea id="csv" spellcheck="false"></textarea>
+      <div class="err" id="err"></div>
+      <input id="file" type="file" accept=".csv,text/csv">
+    </div>
+    <div>
+      <label for="title">Title</label>
+      <input id="title" type="text">
+    </div>
+    <div class="row">
+      <div><label for="unit">Unit suffix</label><input id="unit" type="text" placeholder="%, $, …"></div>
+      <div><label for="topn">Bars shown</label>
+        <select id="topn"><option>5</option><option>8</option><option selected>10</option><option>12</option><option>15</option></select></div>
+    </div>
+    <div class="row">
+      <div><label for="format">Format</label>
+        <select id="format"><option value="1280x720" selected>16:9 landscape</option><option value="720x1280">9:16 vertical</option><option value="960x960">1:1 square</option></select></div>
+      <div><label for="theme">Theme</label>
+        <select id="theme"><option value="paper" selected>Paper</option><option value="midnight">Midnight</option></select></div>
+    </div>
+    <div>
+      <label for="speed">Seconds per period: <span id="speedVal">0.9</span>s</label>
+      <input id="speed" type="range" min="0.3" max="2.5" step="0.1" value="0.9" style="width:100%">
+    </div>
+    <p class="hint">Missing values carry the last known value forward. Colors are assigned in CSV order and never change mid-race.</p>
+  </aside>
+</main>
+<footer>
+  Batch-check a CSV from the terminal: <code>node tools/chartrace.mjs validate data.csv</code> ·
+  render a preview frame: <code>node tools/chartrace.mjs frame data.csv --at 2018.5 --out frame.svg</code><br>
+  Agents can build races too — the included skill teaches them the CSV formats, preview frames, and how to pick a good story.
+</footer>
+<script>
+// ChartRace core: CSV parsing + interpolation model.
+// No dependencies. The browser player inlines this exact file (see
+// tools/build-player.mjs), so the CLI and the player can never drift apart.
+
+const PALETTE = [
+  "#e4572e", "#2e86ab", "#f2b134", "#4caf7d", "#8e5ea2", "#e56399",
+  "#3d5a80", "#98c1d9", "#ee6c4d", "#6a994e", "#bc4749", "#577590",
+];
+
+// Accepts two CSV shapes:
+//   long: name,year,value  (header names flexible: entity/name, year/date/time/period, value)
+//   wide: name,2000,2001,2002  (first column is the entity, rest are periods)
+function parseCSV(text) {
+  const rows = text.trim().split(/\r?\n/).filter((l) => l.trim() !== "")
+    .map((line) => splitRow(line));
+  if (rows.length < 2) throw new Error("CSV needs a header row and at least one data row.");
+  const header = rows[0].map((h) => h.trim());
+  const lower = header.map((h) => h.toLowerCase());
+  const nameIdx = lower.findIndex((h) => ["name", "entity", "label", "category"].includes(h));
+  const timeIdx = lower.findIndex((h) => ["year", "date", "time", "period"].includes(h));
+  const valueIdx = lower.findIndex((h) => ["value", "count", "amount", "score"].includes(h));
+
+  const data = new Map(); // name -> Map(period -> value)
+  const periods = new Set();
+  const put = (name, period, value) => {
+    if (!name || !Number.isFinite(period) || !Number.isFinite(value)) return;
+    if (!data.has(name)) data.set(name, new Map());
+    data.get(name).set(period, value);
+    periods.add(period);
+  };
+
+  if (nameIdx >= 0 && timeIdx >= 0 && valueIdx >= 0) {
+    for (const r of rows.slice(1)) put(r[nameIdx]?.trim(), num(r[timeIdx]), num(r[valueIdx]));
+  } else {
+    // Wide format: header[0] is the entity column, the rest are periods.
+    const cols = header.slice(1).map((h) => num(h));
+    if (cols.some((c) => !Number.isFinite(c)))
+      throw new Error("Could not detect CSV format. Use long format (name,year,value) or wide format (name,2000,2001,...).");
+    for (const r of rows.slice(1)) {
+      const name = r[0]?.trim();
+      cols.forEach((period, i) => put(name, period, num(r[i + 1])));
+    }
+  }
+  if (data.size === 0) throw new Error("No valid data rows found.");
+  const sortedPeriods = [...periods].sort((a, b) => a - b);
+  if (sortedPeriods.length < 2) throw new Error("Need at least two periods to race between.");
+
+  // Fill gaps: carry the last known value forward, 0 before the first.
+  const entities = [...data.entries()].map(([name, byPeriod], i) => {
+    let last = 0;
+    const values = sortedPeriods.map((p) => {
+      if (byPeriod.has(p)) last = byPeriod.get(p);
+      return last;
+    });
+    return { name, values, color: PALETTE[i % PALETTE.length] };
+  });
+  return { periods: sortedPeriods, entities };
+}
+
+function splitRow(line) {
+  const out = [];
+  let cur = "", quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quoted) {
+      if (c === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else cur += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { out.push(cur); cur = ""; }
+    else cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+function num(s) {
+  if (s === undefined || s === null) return NaN;
+  return Number(String(s).trim().replace(/[$€£,\s]/g, ""));
+}
+
+const smooth = (x) => x * x * (3 - 2 * x);
+
+// Frame state at time t (t in period units, e.g. 2015.5).
+// Returns rows sorted by value desc, each with a fractional `slot`
+// (interpolated rank position) so bars glide past each other.
+function frameAt(model, t) {
+  const { periods, entities } = model;
+  const clamped = Math.min(Math.max(t, periods[0]), periods[periods.length - 1]);
+  let i = periods.findIndex((p) => p >= clamped);
+  if (i <= 0) i = 1;
+  const p0 = periods[i - 1], p1 = periods[i];
+  const rawFrac = p1 === p0 ? 0 : (clamped - p0) / (p1 - p0);
+  const frac = smooth(rawFrac);
+
+  const rankAt = (idx) => {
+    const order = entities.map((e, k) => [e.values[idx], k]).sort((a, b) => b[0] - a[0]);
+    const ranks = new Array(entities.length);
+    order.forEach(([, k], r) => { ranks[k] = r; });
+    return ranks;
+  };
+  const ranks0 = rankAt(i - 1), ranks1 = rankAt(i);
+
+  const rows = entities.map((e, k) => {
+    const value = e.values[i - 1] + (e.values[i] - e.values[i - 1]) * frac;
+    const slot = ranks0[k] + (ranks1[k] - ranks0[k]) * frac;
+    return { name: e.name, color: e.color, value, slot };
+  }).sort((a, b) => b.value - a.value);
+  const max = Math.max(...rows.map((r) => r.value), 1e-9);
+  return { t: clamped, periodLabel: formatPeriod(clamped, periods), rows, max };
+}
+
+function formatPeriod(t, periods) {
+  const allYears = periods.every((p) => Number.isInteger(p) && p >= 1000 && p <= 9999);
+  return allYears ? String(Math.round(t)) : String(Math.round(t * 100) / 100);
+}
+
+function formatValue(v) {
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return trim(v / 1e9) + "B";
+  if (abs >= 1e6) return trim(v / 1e6) + "M";
+  if (abs >= 1e4) return trim(v / 1e3) + "K";
+  if (abs >= 100) return String(Math.round(v));
+  if (abs >= 1) return trim(v);
+  return String(Math.round(v * 100) / 100);
+}
+const trim = (v) => String(Math.round(v * 10) / 10).replace(/\.0$/, "");
+
+function stats(model) {
+  const { periods, entities } = model;
+  const leaders = periods.map((p, i) =>
+    entities.reduce((best, e) => (e.values[i] > best.values[i] ? e : best)).name);
+  let changes = 0;
+  for (let i = 1; i < leaders.length; i++) if (leaders[i] !== leaders[i - 1]) changes++;
+  const rankOf = (idx) => {
+    const order = [...entities].sort((a, b) => b.values[idx] - a.values[idx]);
+    return new Map(order.map((e, r) => [e.name, r + 1]));
+  };
+  const first = rankOf(0), last = rankOf(periods.length - 1);
+  let climber = null;
+  for (const e of entities) {
+    const gain = first.get(e.name) - last.get(e.name);
+    if (!climber || gain > climber.gain) climber = { name: e.name, gain, from: first.get(e.name), to: last.get(e.name) };
+  }
+  return {
+    entities: entities.length,
+    periods: periods.length,
+    from: periods[0],
+    to: periods[periods.length - 1],
+    leaderChanges: changes,
+    finalLeader: leaders[leaders.length - 1],
+    biggestClimber: climber,
+  };
+}
+
+// Demo datasets. Illustrative numbers, not real statistics — bring your own CSV.
+const SAMPLES = {
+  languages: {
+    title: "Programming languages (demo data)",
+    csv: `name,year,value
+JavaScript,2015,62
+Python,2015,38
+Java,2015,55
+PHP,2015,48
+C#,2015,34
+Ruby,2015,22
+Go,2015,8
+Rust,2015,3
+JavaScript,2018,71
+Python,2018,58
+Java,2018,52
+PHP,2018,41
+C#,2018,33
+Ruby,2018,16
+Go,2018,17
+Rust,2018,9
+JavaScript,2021,79
+Python,2021,74
+Java,2021,46
+PHP,2021,35
+C#,2021,31
+Ruby,2021,12
+Go,2021,26
+Rust,2021,18
+JavaScript,2024,84
+Python,2024,88
+Java,2024,41
+PHP,2024,29
+C#,2024,30
+Ruby,2024,9
+Go,2024,34
+Rust,2024,27`,
+  },
+  kingdoms: {
+    title: "Kingdoms' gold (demo data)",
+    csv: `name,1200,1250,1300,1350,1400
+Aurelia,420,510,610,700,760
+Bravania,650,600,540,470,430
+Corvath,300,380,520,690,880
+Dunmore,180,240,300,360,410
+Elvaris,520,560,590,575,560
+Falkreach,90,150,260,430,800`,
+  },
+  pets: {
+    title: "Pet popularity (demo data)",
+    csv: `name,year,value
+Cats,2010,45
+Dogs,2010,52
+Fish,2010,18
+Birds,2010,11
+Rabbits,2010,7
+Hamsters,2010,9
+Cats,2015,54
+Dogs,2015,55
+Fish,2015,15
+Birds,2015,10
+Rabbits,2015,9
+Hamsters,2015,8
+Cats,2020,68
+Dogs,2020,61
+Fish,2020,13
+Birds,2020,12
+Rabbits,2020,11
+Hamsters,2020,7
+Cats,2025,79
+Dogs,2025,66
+Fish,2025,12
+Birds,2025,14
+Rabbits,2025,13
+Hamsters,2025,6`,
+  },
+};
+
+// ChartRace layout: frame state -> positioned bars.
+// Shared by the canvas player and the CLI SVG renderer, so a preview frame
+// from the terminal matches the exported video.
+
+
+const THEMES = {
+  paper: { bg: "#f6f1e7", ink: "#23201b", muted: "#8a8172", grid: "#ddd3bf" },
+  midnight: { bg: "#141a26", ink: "#eef1f6", muted: "#8d99ae", grid: "#2a3448" },
+};
+
+function layout(frame, opts = {}) {
+  const W = opts.width ?? 1280, H = opts.height ?? 720;
+  const topN = opts.topN ?? 10;
+  const title = opts.title ?? "";
+  const unit = opts.unit ?? "";
+  const theme = THEMES[opts.theme] ?? THEMES.paper;
+
+  const padX = Math.round(W * 0.045);
+  const titleH = Math.round(H * 0.13);
+  const labelW = Math.round(W * 0.17);
+  const barX = padX + labelW;
+  const barMaxW = W - barX - padX - Math.round(W * 0.09);
+  const rowsH = H - titleH - Math.round(H * 0.06);
+  const rowH = rowsH / topN;
+  const barH = Math.max(6, rowH * 0.68);
+
+  const bars = frame.rows
+    .filter((r) => r.slot < topN - 0.15)
+    .map((r) => {
+      const w = Math.max(2, (r.value / frame.max) * barMaxW);
+      const y = titleH + r.slot * rowH + (rowH - barH) / 2;
+      return {
+        name: r.name, color: r.color,
+        x: barX, y, w, h: barH,
+        labelX: barX - 12, labelY: y + barH / 2,
+        valueText: formatValue(r.value) + unit,
+        valueX: barX + w + 12, valueY: y + barH / 2,
+        fontSize: Math.min(30, Math.max(13, barH * 0.52)),
+      };
+    });
+
+  // Axis ticks at 0 / 25 / 50 / 75 / 100% of the current max.
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => ({
+    x: barX + f * barMaxW,
+    text: formatValue(frame.max * f) + unit,
+  }));
+
+  return {
+    W, H, theme, title, periodLabel: frame.periodLabel,
+    titleX: padX, titleY: Math.round(H * 0.075),
+    titleSize: Math.round(Math.min(44, W * 0.034)),
+    periodX: W - padX, periodY: H - Math.round(H * 0.05),
+    periodSize: Math.round(Math.min(96, H * 0.13)),
+    bars, ticks,
+    gridTop: titleH, gridBottom: titleH + rowsH,
+    tickY: titleH + rowsH + Math.round(H * 0.035),
+    tickSize: Math.max(11, Math.round(W * 0.011)),
+  };
+}
+
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function toSVG(L) {
+  const t = L.theme;
+  const parts = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${L.W} ${L.H}" width="${L.W}" height="${L.H}" font-family="system-ui, sans-serif">`,
+    `<rect width="${L.W}" height="${L.H}" fill="${t.bg}"/>`,
+    `<text x="${L.titleX}" y="${L.titleY}" font-size="${L.titleSize}" font-weight="700" fill="${t.ink}">${esc(L.title)}</text>`,
+  ];
+  for (const tick of L.ticks) {
+    parts.push(`<line x1="${tick.x}" y1="${L.gridTop}" x2="${tick.x}" y2="${L.gridBottom}" stroke="${t.grid}" stroke-width="1"/>`);
+    parts.push(`<text x="${tick.x}" y="${L.tickY}" font-size="${L.tickSize}" fill="${t.muted}" text-anchor="middle">${esc(tick.text)}</text>`);
+  }
+  for (const b of L.bars) {
+    parts.push(`<rect x="${b.x}" y="${b.y.toFixed(1)}" width="${b.w.toFixed(1)}" height="${b.h.toFixed(1)}" rx="4" fill="${b.color}"/>`);
+    parts.push(`<text x="${b.labelX}" y="${b.labelY.toFixed(1)}" font-size="${b.fontSize}" font-weight="600" fill="${t.ink}" text-anchor="end" dominant-baseline="middle">${esc(b.name)}</text>`);
+    parts.push(`<text x="${b.valueX.toFixed(1)}" y="${b.valueY.toFixed(1)}" font-size="${b.fontSize}" fill="${t.muted}" dominant-baseline="middle">${esc(b.valueText)}</text>`);
+  }
+  parts.push(`<text x="${L.periodX}" y="${L.periodY}" font-size="${L.periodSize}" font-weight="800" fill="${t.grid}" text-anchor="end">${esc(L.periodLabel)}</text>`);
+  parts.push("</svg>");
+  return parts.join("\n");
+}
+
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+let model = null, t = 0, playing = false, lastTs = 0;
+
+const sampleSel = $("sample");
+for (const [key, s] of Object.entries(SAMPLES)) {
+  const o = document.createElement("option"); o.value = key; o.textContent = s.title; sampleSel.appendChild(o);
+}
+function loadSample(key) {
+  $("csv").value = SAMPLES[key].csv;
+  $("title").value = SAMPLES[key].title;
+  reparse();
+}
+function reparse() {
+  try {
+    model = parseCSV($("csv").value);
+    $("err").textContent = "";
+    t = model.periods[0];
+    draw();
+  } catch (e) { $("err").textContent = e.message; }
+}
+function opts() {
+  const [w, h] = $("format").value.split("x").map(Number);
+  return { width: w, height: h, title: $("title").value, unit: $("unit").value,
+           topN: Number($("topn").value), theme: $("theme").value };
+}
+function draw() {
+  if (!model) return;
+  const o = opts();
+  if (cv.width !== o.width || cv.height !== o.height) { cv.width = o.width; cv.height = o.height; }
+  const L = layout(frameAt(model, t), o);
+  const th = L.theme;
+  ctx.fillStyle = th.bg; ctx.fillRect(0, 0, L.W, L.H);
+  ctx.fillStyle = th.ink; ctx.font = `700 ${L.titleSize}px system-ui, sans-serif`;
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  ctx.fillText(L.title, L.titleX, L.titleY);
+  ctx.strokeStyle = th.grid; ctx.lineWidth = 1;
+  ctx.fillStyle = th.muted; ctx.font = `${L.tickSize}px system-ui, sans-serif`; ctx.textAlign = "center";
+  for (const tick of L.ticks) {
+    ctx.beginPath(); ctx.moveTo(tick.x, L.gridTop); ctx.lineTo(tick.x, L.gridBottom); ctx.stroke();
+    ctx.fillText(tick.text, tick.x, L.tickY);
+  }
+  for (const b of L.bars) {
+    ctx.fillStyle = b.color;
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 4); ctx.fill();
+    ctx.font = `600 ${b.fontSize}px system-ui, sans-serif`;
+    ctx.fillStyle = th.ink; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(b.name, b.labelX, b.labelY);
+    ctx.fillStyle = th.muted; ctx.textAlign = "left";
+    ctx.fillText(b.valueText, b.valueX, b.valueY);
+  }
+  ctx.fillStyle = th.grid; ctx.font = `800 ${L.periodSize}px system-ui, sans-serif`;
+  ctx.textAlign = "right"; ctx.textBaseline = "alphabetic";
+  ctx.fillText(L.periodLabel, L.periodX, L.periodY);
+  const span = model.periods[model.periods.length - 1] - model.periods[0];
+  $("scrub").value = span ? Math.round(((t - model.periods[0]) / span) * 1000) : 0;
+  $("clock").textContent = L.periodLabel;
+}
+function step(ts) {
+  if (!playing) return;
+  const dt = Math.min(0.05, (ts - lastTs) / 1000); lastTs = ts;
+  const per = Number($("speed").value);
+  const gaps = model.periods.length - 1;
+  const span = model.periods[model.periods.length - 1] - model.periods[0];
+  t += (dt / per) * (span / gaps);
+  if (t >= model.periods[model.periods.length - 1]) {
+    t = model.periods[model.periods.length - 1];
+    setPlaying(false);
+    if (recorder) recorder.stop();
+  }
+  draw();
+  if (playing) requestAnimationFrame(step);
+}
+function setPlaying(on) {
+  playing = on;
+  $("play").textContent = on ? "⏸ Pause" : "▶ Play";
+  if (on) { lastTs = performance.now(); requestAnimationFrame(step); }
+}
+$("play").onclick = () => {
+  if (!model) return;
+  if (!playing && t >= model.periods[model.periods.length - 1]) t = model.periods[0];
+  setPlaying(!playing);
+};
+$("scrub").oninput = (e) => {
+  if (!model) return;
+  const span = model.periods[model.periods.length - 1] - model.periods[0];
+  t = model.periods[0] + (Number(e.target.value) / 1000) * span;
+  draw();
+};
+sampleSel.onchange = () => loadSample(sampleSel.value);
+$("csv").oninput = reparse;
+$("file").onchange = async (e) => { if (e.target.files[0]) { $("csv").value = await e.target.files[0].text(); reparse(); } };
+for (const id of ["title", "unit", "topn", "format", "theme"]) $(id).oninput = draw;
+$("speed").oninput = () => { $("speedVal").textContent = $("speed").value; };
+$("png").onclick = () => {
+  const a = document.createElement("a");
+  a.href = cv.toDataURL("image/png"); a.download = "chartrace-frame.png"; a.click();
+};
+let recorder = null;
+$("export").onclick = () => {
+  if (!model || recorder) return;
+  const mime = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+    .find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  if (!mime) { $("err").textContent = "WebM export is not supported in this browser."; return; }
+  const chunks = [];
+  recorder = new MediaRecorder(cv.captureStream(30), { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+  recorder.ondataavailable = (e) => chunks.push(e.data);
+  recorder.onstop = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+    a.download = "chartrace.webm"; a.click();
+    recorder = null; $("export").textContent = "Export WebM";
+  };
+  $("export").textContent = "● Recording…";
+  t = model.periods[0]; draw();
+  recorder.start();
+  setPlaying(true);
+};
+loadSample("languages");
+</script>
+</body>
+</html>

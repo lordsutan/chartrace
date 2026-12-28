@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChartRace — bar chart races from CSV</title>
+<meta name="description" content="Turn a CSV into an animated bar chart race. One HTML file, no upload, export WebM. Agent skill included.">
+<style>
+  :root { --bg:#f6f1e7; --ink:#23201b; --muted:#8a8172; --card:#fffdf7; --line:#ddd3bf; --accent:#e4572e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:28px 20px 6px; max-width:1180px; margin:0 auto; }
+  h1 { margin:0; font-size:34px; letter-spacing:-.5px; }
+  h1 .pop { color:var(--accent); }
+  .tag { color:var(--muted); margin:6px 0 0; font-size:16px; }
+  main { max-width:1180px; margin:0 auto; padding:18px 20px 40px; display:grid; grid-template-columns:1fr 320px; gap:18px; }
+  @media (max-width:900px){ main{grid-template-columns:1fr;} }
+  .stage { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; }
+  canvas { width:100%; height:auto; display:block; border-radius:8px; }
+  .transport { display:flex; gap:10px; align-items:center; margin-top:12px; }
+  .transport input[type=range]{ flex:1; }
+  button { font:inherit; font-weight:600; border:1px solid var(--line); background:var(--card); color:var(--ink);
+           border-radius:9px; padding:9px 14px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  label { font-size:13px; font-weight:600; color:var(--muted); display:block; margin-bottom:5px; }
+  select, input[type=text], textarea { width:100%; font:inherit; padding:9px 10px; border:1px solid var(--line);
+           border-radius:9px; background:#fff; color:var(--ink); }
+  textarea { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; height:150px; resize:vertical; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .hint { font-size:12.5px; color:var(--muted); line-height:1.5; }
+  .err { color:#b3261e; font-size:13px; min-height:16px; }
+  footer { max-width:1180px; margin:0 auto; padding:0 20px 36px; color:var(--muted); font-size:14px; line-height:1.6; }
+  code { background:#efe7d6; padding:1px 6px; border-radius:5px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Chart<span class="pop">Race</span></h1>
+  <p class="tag">A CSV in, a bar chart race out. Nothing leaves your browser — export the video when it looks right.</p>
+</header>
+<main>
+  <section class="stage">
+    <canvas id="cv" width="1280" height="720"></canvas>
+    <div class="transport">
+      <button id="play" class="primary">▶ Play</button>
+      <input id="scrub" type="range" min="0" max="1000" value="0">
+      <span id="clock" class="hint"></span>
+    </div>
+    <div class="transport">
+      <button id="export">Export WebM</button>
+      <button id="png">PNG frame</button>
+      <span class="hint">WebM records in real time — the race plays once while it records.</span>
+    </div>
+  </section>
+  <aside class="panel">
+    <div>
+      <label for="sample">Sample data (illustrative)</label>
+      <select id="sample"></select>
+    </div>
+    <div>
+      <label for="csv">Your CSV — long <code>name,year,value</code> or wide <code>name,2000,2001,…</code></label>
+      <textarea id="csv" spellcheck="false"></textarea>
+      <div class="err" id="err"></div>
+      <input id="file" type="file" accept=".csv,text/csv">
+    </div>
+    <div>
+      <label for="title">Title</label>
+      <input id="title" type="text">
+    </div>
+    <div class="row">
+      <div><label for="unit">Unit suffix</label><input id="unit" type="text" placeholder="%, $, …"></div>
+      <div><label for="topn">Bars shown</label>
+        <select id="topn"><option>5</option><option>8</option><option selected>10</option><option>12</option><option>15</option></select></div>
+    </div>
+    <div class="row">
+      <div><label for="format">Format</label>
+        <select id="format"><option value="1280x720" selected>16:9 landscape</option><option value="720x1280">9:16 vertical</option><option value="960x960">1:1 square</option></select></div>
+      <div><label for="theme">Theme</label>
+        <select id="theme"><option value="paper" selected>Paper</option><option value="midnight">Midnight</option></select></div>
+    </div>
+    <div>
+      <label for="speed">Seconds per period: <span id="speedVal">0.9</span>s</label>
+      <input id="speed" type="range" min="0.3" max="2.5" step="0.1" value="0.9" style="width:100%">
+    </div>
+    <p class="hint">Missing values carry the last known value forward. Colors are assigned in CSV order and never change mid-race.</p>
+  </aside>
+</main>
+<footer>
+  Batch-check a CSV from the terminal: <code>node tools/chartrace.mjs validate data.csv</code> ·
+  render a preview frame: <code>node tools/chartrace.mjs frame data.csv --at 2018.5 --out frame.svg</code><br>
+  Agents can build races too — the included skill teaches them the CSV formats, preview frames, and how to pick a good story.
+</footer>
+<script>
+/*__CORE__*/
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+let model = null, t = 0, playing = false, lastTs = 0;
+
+const sampleSel = $("sample");
+for (const [key, s] of Object.entries(SAMPLES)) {
+  const o = document.createElement("option"); o.value = key; o.textContent = s.title; sampleSel.appendChild(o);
+}
+function loadSample(key) {
+  $("csv").value = SAMPLES[key].csv;
+  $("title").value = SAMPLES[key].title;
+  reparse();
+}
+function reparse() {
+  try {
+    model = parseCSV($("csv").value);
+    $("err").textContent = "";
+    t = model.periods[0];
+    draw();
+  } catch (e) { $("err").textContent = e.message; }
+}
+function opts() {
+  const [w, h] = $("format").value.split("x").map(Number);
+  return { width: w, height: h, title: $("title").value, unit: $("unit").value,
+           topN: Number($("topn").value), theme: $("theme").value };
+}
+function draw() {
+  if (!model) return;
+  const o = opts();
+  if (cv.width !== o.width || cv.height !== o.height) { cv.width = o.width; cv.height = o.height; }
+  const L = layout(frameAt(model, t), o);
+  const th = L.theme;
+  ctx.fillStyle = th.bg; ctx.fillRect(0, 0, L.W, L.H);
+  ctx.fillStyle = th.ink; ctx.font = `700 ${L.titleSize}px system-ui, sans-serif`;
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  ctx.fillText(L.title, L.titleX, L.titleY);
+  ctx.strokeStyle = th.grid; ctx.lineWidth = 1;
+  ctx.fillStyle = th.muted; ctx.font = `${L.tickSize}px system-ui, sans-serif`; ctx.textAlign = "center";
+  for (const tick of L.ticks) {
+    ctx.beginPath(); ctx.moveTo(tick.x, L.gridTop); ctx.lineTo(tick.x, L.gridBottom); ctx.stroke();
+    ctx.fillText(tick.text, tick.x, L.tickY);
+  }
+  for (const b of L.bars) {
+    ctx.fillStyle = b.color;
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 4); ctx.fill();
+    ctx.font = `600 ${b.fontSize}px system-ui, sans-serif`;
+    ctx.fillStyle = th.ink; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.fillText(b.name, b.labelX, b.labelY);
+    ctx.fillStyle = th.muted; ctx.textAlign = "left";
+    ctx.fillText(b.valueText, b.valueX, b.valueY);
+  }
+  ctx.fillStyle = th.grid; ctx.font = `800 ${L.periodSize}px system-ui, sans-serif`;
+  ctx.textAlign = "right"; ctx.textBaseline = "alphabetic";
+  ctx.fillText(L.periodLabel, L.periodX, L.periodY);
+  const span = model.periods[model.periods.length - 1] - model.periods[0];
+  $("scrub").value = span ? Math.round(((t - model.periods[0]) / span) * 1000) : 0;
+  $("clock").textContent = L.periodLabel;
+}
+function step(ts) {
+  if (!playing) return;
+  const dt = Math.min(0.05, (ts - lastTs) / 1000); lastTs = ts;
+  const per = Number($("speed").value);
+  const gaps = model.periods.length - 1;
+  const span = model.periods[model.periods.length - 1] - model.periods[0];
+  t += (dt / per) * (span / gaps);
+  if (t >= model.periods[model.periods.length - 1]) {
+    t = model.periods[model.periods.length - 1];
+    setPlaying(false);
+    if (recorder) recorder.stop();
+  }
+  draw();
+  if (playing) requestAnimationFrame(step);
+}
+function setPlaying(on) {
+  playing = on;
+  $("play").textContent = on ? "⏸ Pause" : "▶ Play";
+  if (on) { lastTs = performance.now(); requestAnimationFrame(step); }
+}
+$("play").onclick = () => {
+  if (!model) return;
+  if (!playing && t >= model.periods[model.periods.length - 1]) t = model.periods[0];
+  setPlaying(!playing);
+};
+$("scrub").oninput = (e) => {
+  if (!model) return;
+  const span = model.periods[model.periods.length - 1] - model.periods[0];
+  t = model.periods[0] + (Number(e.target.value) / 1000) * span;
+  draw();
+};
+sampleSel.onchange = () => loadSample(sampleSel.value);
+$("csv").oninput = reparse;
+$("file").onchange = async (e) => { if (e.target.files[0]) { $("csv").value = await e.target.files[0].text(); reparse(); } };
+for (const id of ["title", "unit", "topn", "format", "theme"]) $(id).oninput = draw;
+$("speed").oninput = () => { $("speedVal").textContent = $("speed").value; };
+$("png").onclick = () => {
+  const a = document.createElement("a");
+  a.href = cv.toDataURL("image/png"); a.download = "chartrace-frame.png"; a.click();
+};
+let recorder = null;
+$("export").onclick = () => {
+  if (!model || recorder) return;
+  const mime = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+    .find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  if (!mime) { $("err").textContent = "WebM export is not supported in this browser."; return; }
+  const chunks = [];
+  recorder = new MediaRecorder(cv.captureStream(30), { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+  recorder.ondataavailable = (e) => chunks.push(e.data);
+  recorder.onstop = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(chunks, { type: "video/webm" }));
+    a.download = "chartrace.webm"; a.click();
+    recorder = null; $("export").textContent = "Export WebM";
+  };
+  $("export").textContent = "● Recording…";
+  t = model.periods[0]; draw();
+  recorder.start();
+  setPlaying(true);
+};
+loadSample("languages");
+</script>
+</body>
+</html>
